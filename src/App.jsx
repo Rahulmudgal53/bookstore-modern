@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
 const categories = ['All', 'Fiction', 'Business', 'Design', 'Self Growth', 'Science']
@@ -90,12 +90,29 @@ const formatPrice = (value) =>
     maximumFractionDigits: 0,
   }).format(value)
 
+const oauthErrorMessages = {
+  cancelled: 'sign-in was cancelled.',
+  email_unavailable: 'did not provide a verified email address.',
+  invalid_state: 'sign-in could not be verified. Please try again.',
+  not_configured: 'sign-in is not configured.',
+  account_exists: 'account already exists for this email. Sign in first, then link this provider from account settings.',
+  link_conflict: 'account is already linked to another user.',
+  link_session_expired: 'session expired before account linking completed. Sign in and try again.',
+  provider_error: 'sign-in failed. Please try again.',
+}
+
 function App() {
+  const initialUrl = new URL(window.location.href)
+  const initialOAuthError = initialUrl.searchParams.get('oauth_error')
+  const initialOAuthResult = initialUrl.searchParams.get('oauth')
+  const initialOAuthProvider = initialUrl.searchParams.get('provider')
+  const initialResetToken = new URLSearchParams(initialUrl.hash.slice(1)).get('reset_token') || ''
+  const hasInvalidOAuthProvider = initialOAuthResult &&
+    !['github', 'google'].includes(initialOAuthProvider)
   const [books, setBooks] = useState(fallbackBooks)
   const [activeCategory, setActiveCategory] = useState('All')
   const [search, setSearch] = useState('')
   const [sortBy, setSortBy] = useState('featured')
-  const [liveReaders, setLiveReaders] = useState(1486)
   const [wishlist, setWishlist] = useState(() => {
     try {
       const saved = localStorage.getItem('bookstore-wishlist')
@@ -105,10 +122,13 @@ function App() {
     }
   })
   const [selectedBook, setSelectedBook] = useState(fallbackBooks[1])
-  const [subscribed, setSubscribed] = useState(false)
   const [isCartOpen, setIsCartOpen] = useState(false)
-  const [isAuthOpen, setIsAuthOpen] = useState(false)
-  const [authMode, setAuthMode] = useState('login')
+  const [isAuthOpen, setIsAuthOpen] = useState(
+    Boolean(initialOAuthError || initialResetToken || hasInvalidOAuthProvider),
+  )
+  const [authMode, setAuthMode] = useState(initialResetToken ? 'reset' : 'login')
+  const [resetToken, setResetToken] = useState(initialResetToken)
+  const [showPassword, setShowPassword] = useState(false)
   const [authForm, setAuthForm] = useState({
     name: '',
     email: '',
@@ -122,25 +142,22 @@ function App() {
       return []
     }
   })
-  const [user, setUser] = useState(() => {
-    try {
-      const saved = localStorage.getItem('bookstore-user')
-      return saved ? JSON.parse(saved) : null
-    } catch {
-      return null
-    }
-  })
+  const [user, setUser] = useState(null)
   const [activePage, setActivePage] = useState(() =>
     user?.role === 'admin' || user?.role === 'manager' ? 'overview' : 'store',
   )
-  const [token, setToken] = useState(() => {
-    try {
-      return localStorage.getItem('bookstore-token') || ''
-    } catch {
-      return ''
-    }
-  })
-  const [authMessage, setAuthMessage] = useState('')
+  const [token, setToken] = useState('')
+  const [authMessage, setAuthMessage] = useState(
+    initialOAuthError
+      ? `${initialOAuthProvider === 'google' ? 'Google' : 'GitHub'} ${
+          oauthErrorMessages[initialOAuthError] || oauthErrorMessages.provider_error
+        }`
+      : hasInvalidOAuthProvider
+        ? 'Social sign-in failed. Please try again.'
+        : initialResetToken ? 'Choose a new password to finish resetting your account.' : '',
+  )
+  const oauthCompletionRequest = useRef(null)
+  const refreshRequest = useRef(null)
   const [checkoutMessage, setCheckoutMessage] = useState('')
   const [orders, setOrders] = useState(() => {
     try {
@@ -172,16 +189,53 @@ function App() {
   const isAdmin = user?.role === 'admin'
   const isManager = user?.role === 'manager' || isAdmin
   const currentUserId = user?.id
+  const oauthProviders = [
+    { id: 'github', name: 'GitHub', clientId: import.meta.env.VITE_GITHUB_CLIENT_ID },
+    { id: 'google', name: 'Google', clientId: import.meta.env.VITE_GOOGLE_CLIENT_ID },
+  ].filter((provider) => provider.clientId)
 
   const apiFetch = useCallback(async (url, options = {}) => {
-    const response = await fetch(url, {
+    const sendRequest = (accessToken) => fetch(url, {
       ...options,
       headers: {
         ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
         ...options.headers,
       },
     })
+    let response = await sendRequest(token)
+
+    if (response.status === 401 && token) {
+      if (!refreshRequest.current) {
+        refreshRequest.current = fetch('/api/auth/refresh', { method: 'POST' })
+          .then(async (refreshResponse) => {
+            const refreshed = await refreshResponse.json().catch(() => ({}))
+            if (!refreshResponse.ok) {
+              throw new Error(refreshed.message || 'Session expired. Please sign in again.')
+            }
+            return refreshed
+          })
+          .finally(() => {
+            refreshRequest.current = null
+          })
+      }
+
+      try {
+        const refreshed = await refreshRequest.current
+        setToken(refreshed.token)
+        setUser(refreshed.user)
+        setProfileDraft({ name: refreshed.user.name, email: refreshed.user.email })
+        response = await sendRequest(refreshed.token)
+      } catch (error) {
+        setToken('')
+        setUser(null)
+        setOrders([])
+        setWishlist(new Set())
+        setActivePage('store')
+        throw error
+      }
+    }
+
     const data = await response.json().catch(() => ({}))
     if (!response.ok) {
       if (response.status === 401) {
@@ -195,14 +249,6 @@ function App() {
     }
     return data
   }, [token])
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      setLiveReaders((current) => current + Math.floor(Math.random() * 11) - 3)
-    }, 2600)
-
-    return () => clearInterval(interval)
-  }, [])
 
   useEffect(() => {
     fetch('/api/books')
@@ -223,20 +269,102 @@ function App() {
   }, [])
 
   useEffect(() => {
-    if (user) {
-      localStorage.setItem('bookstore-user', JSON.stringify(user))
-    } else {
-      localStorage.removeItem('bookstore-user')
+    const currentUrl = new URL(window.location.href)
+    const oauthResult = currentUrl.searchParams.get('oauth')
+    const oauthError = currentUrl.searchParams.get('oauth_error')
+    const provider = currentUrl.searchParams.get('provider')
+    const hasResetToken = new URLSearchParams(currentUrl.hash.slice(1)).has('reset_token')
+    if (!oauthResult && !oauthError && !hasResetToken) return
+
+    currentUrl.searchParams.delete('oauth')
+    currentUrl.searchParams.delete('oauth_error')
+    currentUrl.searchParams.delete('provider')
+    if (hasResetToken) currentUrl.hash = ''
+    window.history.replaceState({}, document.title, `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`)
+
+    if (oauthError || !oauthResult) return
+    if (!['github', 'google'].includes(provider)) return
+
+    if (oauthResult === 'linked') {
+      fetch('/api/auth/refresh', { method: 'POST' })
+        .then(async (response) => {
+          const data = await response.json().catch(() => ({}))
+          if (response.status === 204 || response.status === 401) {
+            throw new Error('Session expired. Sign in again before linking an account.')
+          }
+          if (!response.ok) throw new Error(data.message || 'Session expired. Please sign in again.')
+          return data
+        })
+        .then((data) => {
+          setUser(data.user)
+          setProfileDraft({ name: data.user.name, email: data.user.email })
+          setToken(data.token)
+          setActivePage('account')
+          setActionMessage(`${provider === 'github' ? 'GitHub' : 'Google'} account linked.`)
+        })
+        .catch((error) => {
+          setAuthMessage(error.message)
+          setIsAuthOpen(true)
+        })
+      return
     }
-  }, [user])
+    if (oauthResult !== 'complete') return
+
+    oauthCompletionRequest.current ||= fetch(`/api/auth/${provider}/complete`)
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.message || 'Social sign-in failed.')
+        return data
+      })
+    oauthCompletionRequest.current
+      .then((data) => {
+        setUser(data.user)
+        setProfileDraft({ name: data.user.name, email: data.user.email })
+        setOrders([])
+        setToken(data.token)
+        setActivePage(data.user.role === 'admin' || data.user.role === 'manager' ? 'overview' : 'store')
+        setAuthMessage('')
+      })
+      .catch((error) => {
+        setAuthMode('login')
+        setAuthMessage(error.message)
+        setIsAuthOpen(true)
+      })
+  }, [])
 
   useEffect(() => {
-    if (token) {
-      localStorage.setItem('bookstore-token', token)
-    } else {
-      localStorage.removeItem('bookstore-token')
+    localStorage.removeItem('bookstore-token')
+    localStorage.removeItem('bookstore-user')
+
+    if (initialResetToken ||
+        (['complete', 'linked'].includes(initialOAuthResult) &&
+          ['github', 'google'].includes(initialOAuthProvider))) {
+      return
     }
-  }, [token])
+
+    let active = true
+    fetch('/api/auth/refresh', { method: 'POST' })
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}))
+        if (response.status === 204 || response.status === 401) return null
+        if (!response.ok) throw new Error(data.message || 'Could not restore your session.')
+        return data
+      })
+      .then((data) => {
+        if (!active || !data) return
+        setUser(data.user)
+        setProfileDraft({ name: data.user.name, email: data.user.email })
+        setToken(data.token)
+        setActivePage(data.user.role === 'admin' || data.user.role === 'manager' ? 'overview' : 'store')
+      })
+      .catch((error) => {
+        if (active) console.error('Session restoration failed:', error)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [initialResetToken, initialOAuthResult, initialOAuthProvider])
 
   useEffect(() => {
     if (!currentUserId || !token) {
@@ -411,11 +539,6 @@ function App() {
     )
   }
 
-  const handleSubscribe = (event) => {
-    event.preventDefault()
-    setSubscribed(true)
-  }
-
   const refreshBooks = async () => {
     const freshBooks = await fetch('/api/books').then((response) => {
       if (!response.ok) throw new Error('Unable to refresh catalog')
@@ -581,6 +704,34 @@ function App() {
     setAuthMessage('')
 
     try {
+      if (authMode === 'forgot') {
+        const response = await fetch('/api/auth/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: authForm.email }),
+        })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.message || 'Password recovery is unavailable.')
+        setAuthMessage(data.message)
+        return
+      }
+
+      if (authMode === 'reset') {
+        const response = await fetch('/api/auth/reset-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: resetToken, password: authForm.password }),
+        })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.message || 'Password reset failed.')
+        setAuthMode('login')
+        setResetToken('')
+        setAuthForm((current) => ({ ...current, password: '' }))
+        setShowPassword(false)
+        setAuthMessage(data.message)
+        return
+      }
+
       const endpoint = authMode === 'register' ? '/api/auth/register' : '/api/auth/login'
       const payload = authMode === 'register'
         ? { name: authForm.name, email: authForm.email, password: authForm.password }
@@ -605,8 +756,19 @@ function App() {
       setActivePage(data.user.role === 'admin' || data.user.role === 'manager' ? 'overview' : 'store')
       setIsAuthOpen(false)
       setAuthForm({ name: '', email: '', password: '' })
+      setShowPassword(false)
     } catch (error) {
       setAuthMessage(error.message)
+    }
+  }
+
+  const startOAuthLink = async (provider) => {
+    try {
+      setActionMessage('')
+      const { authorizationUrl } = await apiFetch(`/api/auth/${provider}/link`, { method: 'POST' })
+      window.location.assign(authorizationUrl)
+    } catch (error) {
+      setActionMessage(error.message)
     }
   }
 
@@ -647,6 +809,11 @@ function App() {
   }
 
   const handleSignOut = () => {
+    fetch('/api/auth/logout', { method: 'POST' })
+      .then((response) => {
+        if (!response.ok) throw new Error('The server could not revoke this session.')
+      })
+      .catch((error) => console.error('Server sign-out failed:', error))
     setUser(null)
     setToken('')
     setAuthMessage('')
@@ -741,29 +908,29 @@ function App() {
               >
                 Explore library
               </button>
-              <button type="button" className="secondary-button" onClick={() => setIsCartOpen(true)}>
-                Member pricing
+              <button type="button" className="secondary-button" onClick={() => document.getElementById('features')?.scrollIntoView({ behavior: 'smooth' })}>
+                Our point of view
               </button>
             </div>
 
             <div className="stats-grid">
               <div>
-                <strong>24k+</strong>
-                <span>books listed</span>
+                <strong>{books.length}</strong>
+                <span>curated titles</span>
               </div>
               <div>
-                <strong>4.9/5</strong>
-                <span>reader rating</span>
+                <strong>{availableCategories.length - 1}</strong>
+                <span>genres to explore</span>
               </div>
               <div>
-                <strong>12 hr</strong>
-                <span>average delivery</span>
+                <strong>Test mode</strong>
+                <span>no payment collected</span>
               </div>
             </div>
           </div>
 
           <div className="hero-visual">
-            <div className="floating-badge top-badge">+39% this week</div>
+            <div className="floating-badge top-badge">A thoughtful place to start</div>
 
             <div className="book-preview" style={{ '--cover-gradient': selectedBook.coverGradient }}>
               <div className="book-cover">
@@ -782,15 +949,15 @@ function App() {
               </div>
             </div>
 
-            <div className="floating-badge bottom-badge">Live now: {liveReaders.toLocaleString()} readers</div>
+            <div className="floating-badge bottom-badge">Selected for curious minds</div>
           </div>
         </section>
 
         <section id="catalog" className="catalog-section">
           <div className="section-header">
             <div>
-              <span className="eyebrow dark">This week’s picks</span>
-              <h3>Popular reads</h3>
+              <span className="eyebrow dark">The reading room</span>
+              <h3>A few good places to begin</h3>
             </div>
 
             <div className="toolbar">
@@ -861,7 +1028,7 @@ function App() {
 
                   <div className="card-content">
                     <div className="meta-row">
-                      <span className="badge">{book.badge}</span>
+                      <span className="badge">{book.category}</span>
                       <span>⭐ {book.rating}</span>
                     </div>
 
@@ -924,51 +1091,51 @@ function App() {
 
         <section id="features" className="features-section">
           <div className="feature-heading">
-            <span className="eyebrow dark">Why readers stay</span>
-            <h3>Built for serious browsing</h3>
+            <span className="eyebrow dark">A considered collection</span>
+            <h3>A calmer way to find your next read</h3>
           </div>
 
           <div className="feature-grid">
             <div className="feature-card">
               <div className="feature-icon">01</div>
-              <h4>Smart discovery</h4>
-              <p>Advanced curation based on reading habits, genres, and high-converting picks.</p>
+              <h4>Browse your way</h4>
+              <p>Search by title or author, then narrow the shelf by genre and rating.</p>
             </div>
             <div className="feature-card">
               <div className="feature-icon">02</div>
-              <h4>Instant updates</h4>
-              <p>Live reading data, trending titles, and fresh release alerts without the clutter.</p>
+              <h4>Details that matter</h4>
+              <p>See descriptions, prices, availability, and reader reviews before you choose.</p>
             </div>
             <div className="feature-card">
               <div className="feature-icon">03</div>
-              <h4>Trusted quality</h4>
-              <p>Curated selections from experts, authors, and communities who actually read.</p>
+              <h4>Your own reading list</h4>
+              <p>Save titles for later, keep your picks in one place, and come back when you are ready.</p>
             </div>
           </div>
         </section>
 
         <section id="community" className="community-section">
           <div className="community-copy">
-            <span className="eyebrow dark">Readers’ community</span>
-            <h3>What people are reading right now</h3>
+            <span className="eyebrow dark">A little more intention</span>
+            <h3>Less scrolling. More getting lost in a good book.</h3>
             <p>
-              From practical guides to unforgettable fiction, our community keeps the shelves
-              moving with thoughtful reviews and must-read recommendations.
+              Find a small, considered shelf of stories and ideas. Browse at your own pace,
+              save what speaks to you, and share an honest review when you are ready.
             </p>
           </div>
 
           <div className="insight-panel">
             <div>
-              <small>Weekly growth</small>
-              <strong>+28%</strong>
+              <small>Start with</small>
+              <strong>Curiosity</strong>
             </div>
             <div>
-              <small>Members saved</small>
-              <strong>8.4k</strong>
+              <small>Checkout</small>
+              <strong>Test only</strong>
             </div>
             <div>
-              <small>Curators online</small>
-              <strong>142</strong>
+              <small>Made for</small>
+              <strong>Readers</strong>
             </div>
           </div>
         </section>
@@ -996,6 +1163,24 @@ function App() {
               <label>Email<input type="email" value={profileDraft.email} onChange={(event) => setProfileDraft((current) => ({ ...current, email: event.target.value }))} required /></label>
               <button className="primary-button" type="submit">Save profile</button>
             </form>
+
+            <div className="workspace-panel account-social-links">
+              <h4>Linked sign-in methods</h4>
+              <p>Start OAuth linking from this signed-in account to prevent email-only account linking.</p>
+              <div className="account-link-actions">
+                {oauthProviders.map((provider) => (
+                  <button
+                    className="small-action"
+                    key={provider.id}
+                    onClick={() => startOAuthLink(provider.id)}
+                    type="button"
+                  >
+                    Link {provider.name}
+                  </button>
+                ))}
+                {oauthProviders.length === 0 && <p>No social providers are configured.</p>}
+              </div>
+            </div>
 
             {!isManager && (
               <div className="workspace-panel workspace-wishlist">
@@ -1131,16 +1316,14 @@ function App() {
 
         <section id="journal" className="newsletter-section">
           <div>
-            <span className="eyebrow dark">Weekly brief</span>
-            <h3>Fresh recommendations in your inbox.</h3>
+            <span className="eyebrow dark">Make room for a new favorite</span>
+            <h3>Your next great read is on the shelf.</h3>
+            <p>Take a look around. You might find exactly the story you needed.</p>
           </div>
 
-          <form onSubmit={handleSubscribe} className="newsletter-form">
-            <input type="email" placeholder="Enter your email" aria-label="Email address" />
-            <button type="submit">Get the brief</button>
-          </form>
-
-          {subscribed && <p className="success-text">You’re on the list — expect your first recap soon.</p>}
+          <button type="button" className="primary-button" onClick={() => document.getElementById('catalog')?.scrollIntoView({ behavior: 'smooth' })}>
+            Browse the collection
+          </button>
         </section>
 
         {user && activePage === 'orders' && !isManager && (
@@ -1255,7 +1438,12 @@ function App() {
             <div className="auth-header">
               <div>
                 <span className="eyebrow dark">Member access</span>
-                <h3>{authMode === 'login' ? 'Welcome back' : 'Create account'}</h3>
+                <h3>
+                  {authMode === 'login' ? 'Welcome back'
+                    : authMode === 'register' ? 'Create account'
+                      : authMode === 'forgot' ? 'Reset your password'
+                        : 'Choose a new password'}
+                </h3>
               </div>
               <button type="button" className="close-cart" onClick={() => setIsAuthOpen(false)}>
                 ×
@@ -1274,43 +1462,93 @@ function App() {
                 </label>
               )}
 
-              <label>
-                Email
-                <input
-                  type="email"
-                  value={authForm.email}
-                  onChange={(event) => setAuthForm((current) => ({ ...current, email: event.target.value }))}
-                  placeholder="you@example.com"
-                />
-              </label>
+              {authMode !== 'reset' && (
+                <label>
+                  Email
+                  <input
+                    type="email"
+                    value={authForm.email}
+                    onChange={(event) => setAuthForm((current) => ({ ...current, email: event.target.value }))}
+                    placeholder="you@example.com"
+                    autoComplete="email"
+                  />
+                </label>
+              )}
 
-              <label>
-                Password
-                <input
-                  type="password"
-                  value={authForm.password}
-                  onChange={(event) => setAuthForm((current) => ({ ...current, password: event.target.value }))}
-                  placeholder="Enter password"
-                  minLength={authMode === 'register' ? 12 : undefined}
-                  maxLength={128}
-                  autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
-                />
-              </label>
-              {authMode === 'register' && <p className="auth-hint">Use at least 12 characters for your password.</p>}
+              {['login', 'register', 'reset'].includes(authMode) && (
+                <label>
+                  Password
+                  <span className="password-entry">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      value={authForm.password}
+                      onChange={(event) => setAuthForm((current) => ({ ...current, password: event.target.value }))}
+                      placeholder={authMode === 'reset' ? 'Choose a new password' : 'Enter password'}
+                      minLength={['register', 'reset'].includes(authMode) ? 12 : undefined}
+                      maxLength={128}
+                      autoComplete={['register', 'reset'].includes(authMode) ? 'new-password' : 'current-password'}
+                    />
+                    <button
+                      type="button"
+                      className="password-toggle"
+                      onClick={() => setShowPassword((visible) => !visible)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showPassword ? 'Hide' : 'Show'}
+                    </button>
+                  </span>
+                </label>
+              )}
+              {['register', 'reset'].includes(authMode) && (
+                <p className="auth-hint">Use at least 12 characters for your password.</p>
+              )}
+
+              {authMode === 'login' && (
+                <button
+                  type="button"
+                  className="forgot-password"
+                  onClick={() => {
+                    setAuthMode('forgot')
+                    setAuthMessage('')
+                    setAuthForm((current) => ({ ...current, password: '' }))
+                  }}
+                >
+                  Forgot password?
+                </button>
+              )}
 
               {authMessage && <p className="auth-message">{authMessage}</p>}
 
               <button type="submit" className="primary-button full-width">
-                {authMode === 'login' ? 'Sign in' : 'Create account'}
+                {authMode === 'login' ? 'Sign in'
+                  : authMode === 'register' ? 'Create account'
+                    : authMode === 'forgot' ? 'Send reset link'
+                      : 'Update password'}
               </button>
             </form>
+
+            {['login', 'register'].includes(authMode) && (
+              <div className="auth-social-buttons">
+                {oauthProviders.map((provider) => (
+                  <a className="social-button" href={`/api/auth/${provider.id}`} key={provider.id}>
+                    Continue with {provider.name}
+                  </a>
+                ))}
+              </div>
+            )}
 
             <button
               type="button"
               className="switch-mode"
-              onClick={() => setAuthMode((mode) => (mode === 'login' ? 'register' : 'login'))}
+              onClick={() => {
+                setAuthMode((mode) => mode === 'login' ? 'register' : 'login')
+                setAuthMessage('')
+                setShowPassword(false)
+              }}
             >
-              {authMode === 'login' ? 'Need an account? Register' : 'Already have an account? Sign in'}
+              {authMode === 'login' ? 'Need an account? Register'
+                : authMode === 'register' ? 'Already have an account? Sign in'
+                  : 'Back to sign in'}
             </button>
           </div>
         </div>
