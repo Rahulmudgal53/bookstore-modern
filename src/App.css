@@ -879,6 +879,26 @@
   color: #f8fafc;
 }
 
+.password-entry {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.password-entry input {
+  width: 100%;
+  min-width: 0;
+}
+
+.password-toggle {
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 14px;
+  padding: 0 0.9rem;
+  background: transparent;
+  color: #f8fafc;
+  cursor: pointer;
+}
+
 .auth-message {
   margin: 0;
   color: #fecaca;
@@ -887,6 +907,35 @@
 
 .full-width {
   width: 100%;
+}
+
+.auth-social-buttons {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.social-button {
+  display: block;
+  padding: 0.9rem 1rem;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 14px;
+  color: #f8fafc;
+  text-align: center;
+  text-decoration: none;
+}
+
+.social-button:hover {
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.forgot-password {
+  justify-self: end;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: #bfdbfe;
+  cursor: pointer;
 }
 
 .switch-mode {
@@ -1138,6 +1187,23 @@
   cursor: pointer;
   font: inherit;
   font-size: 0.78rem;
+}
+
+.account-social-links > p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.account-link-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.account-link-actions .small-action {
+  border-color: var(--line);
+  background: #e9eee5;
+  color: var(--forest);
 }
 
 .danger-action {
@@ -2108,6 +2174,15 @@
 }
 
 .switch-mode {
+  color: var(--forest);
+}
+
+.social-button,
+.password-toggle {
+  color: var(--forest);
+}
+
+.forgot-password {
   color: var(--forest);
 }
 

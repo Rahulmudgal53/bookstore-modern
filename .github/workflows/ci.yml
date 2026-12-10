@@ -16,7 +16,7 @@ jobs:
         env:
           POSTGRES_DB: bookstore
           POSTGRES_USER: bookstore
-          POSTGRES_PASSWORD: bookstore_test_password
+          POSTGRES_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}-ci-pg
         ports:
           - 5432:5432
         options: >-
@@ -25,9 +25,9 @@ jobs:
           --health-timeout 3s
           --health-retries 10
     env:
-      DATABASE_URL: postgresql://bookstore:bookstore_test_password@localhost:5432/bookstore
+      DATABASE_URL: postgresql://bookstore:${{ github.run_id }}-${{ github.run_attempt }}-ci-pg@localhost:5432/bookstore
       DATABASE_SSL: "false"
-      JWT_SECRET: ci-only-random-test-secret-not-for-deployment-123456
+      JWT_SECRET: ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.sha }}
       PAYMENT_MODE: test
     steps:
       - name: Check out repository

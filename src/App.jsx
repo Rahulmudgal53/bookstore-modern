@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 
 const categories = ['All', 'Fiction', 'Business', 'Design', 'Self Growth', 'Science']
@@ -90,7 +90,25 @@ const formatPrice = (value) =>
     maximumFractionDigits: 0,
   }).format(value)
 
+const oauthErrorMessages = {
+  cancelled: 'sign-in was cancelled.',
+  email_unavailable: 'did not provide a verified email address.',
+  invalid_state: 'sign-in could not be verified. Please try again.',
+  not_configured: 'sign-in is not configured.',
+  account_exists: 'account already exists for this email. Sign in first, then link this provider from account settings.',
+  link_conflict: 'account is already linked to another user.',
+  link_session_expired: 'session expired before account linking completed. Sign in and try again.',
+  provider_error: 'sign-in failed. Please try again.',
+}
+
 function App() {
+  const initialUrl = new URL(window.location.href)
+  const initialOAuthError = initialUrl.searchParams.get('oauth_error')
+  const initialOAuthResult = initialUrl.searchParams.get('oauth')
+  const initialOAuthProvider = initialUrl.searchParams.get('provider')
+  const initialResetToken = new URLSearchParams(initialUrl.hash.slice(1)).get('reset_token') || ''
+  const hasInvalidOAuthProvider = initialOAuthResult &&
+    !['github', 'google'].includes(initialOAuthProvider)
   const [books, setBooks] = useState(fallbackBooks)
   const [activeCategory, setActiveCategory] = useState('All')
   const [search, setSearch] = useState('')
@@ -105,8 +123,12 @@ function App() {
   })
   const [selectedBook, setSelectedBook] = useState(fallbackBooks[1])
   const [isCartOpen, setIsCartOpen] = useState(false)
-  const [isAuthOpen, setIsAuthOpen] = useState(false)
-  const [authMode, setAuthMode] = useState('login')
+  const [isAuthOpen, setIsAuthOpen] = useState(
+    Boolean(initialOAuthError || initialResetToken || hasInvalidOAuthProvider),
+  )
+  const [authMode, setAuthMode] = useState(initialResetToken ? 'reset' : 'login')
+  const [resetToken, setResetToken] = useState(initialResetToken)
+  const [showPassword, setShowPassword] = useState(false)
   const [authForm, setAuthForm] = useState({
     name: '',
     email: '',
@@ -120,25 +142,22 @@ function App() {
       return []
     }
   })
-  const [user, setUser] = useState(() => {
-    try {
-      const saved = localStorage.getItem('bookstore-user')
-      return saved ? JSON.parse(saved) : null
-    } catch {
-      return null
-    }
-  })
+  const [user, setUser] = useState(null)
   const [activePage, setActivePage] = useState(() =>
     user?.role === 'admin' || user?.role === 'manager' ? 'overview' : 'store',
   )
-  const [token, setToken] = useState(() => {
-    try {
-      return localStorage.getItem('bookstore-token') || ''
-    } catch {
-      return ''
-    }
-  })
-  const [authMessage, setAuthMessage] = useState('')
+  const [token, setToken] = useState('')
+  const [authMessage, setAuthMessage] = useState(
+    initialOAuthError
+      ? `${initialOAuthProvider === 'google' ? 'Google' : 'GitHub'} ${
+          oauthErrorMessages[initialOAuthError] || oauthErrorMessages.provider_error
+        }`
+      : hasInvalidOAuthProvider
+        ? 'Social sign-in failed. Please try again.'
+        : initialResetToken ? 'Choose a new password to finish resetting your account.' : '',
+  )
+  const oauthCompletionRequest = useRef(null)
+  const refreshRequest = useRef(null)
   const [checkoutMessage, setCheckoutMessage] = useState('')
   const [orders, setOrders] = useState(() => {
     try {
@@ -170,16 +189,53 @@ function App() {
   const isAdmin = user?.role === 'admin'
   const isManager = user?.role === 'manager' || isAdmin
   const currentUserId = user?.id
+  const oauthProviders = [
+    { id: 'github', name: 'GitHub', clientId: import.meta.env.VITE_GITHUB_CLIENT_ID },
+    { id: 'google', name: 'Google', clientId: import.meta.env.VITE_GOOGLE_CLIENT_ID },
+  ].filter((provider) => provider.clientId)
 
   const apiFetch = useCallback(async (url, options = {}) => {
-    const response = await fetch(url, {
+    const sendRequest = (accessToken) => fetch(url, {
       ...options,
       headers: {
         ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
         ...options.headers,
       },
     })
+    let response = await sendRequest(token)
+
+    if (response.status === 401 && token) {
+      if (!refreshRequest.current) {
+        refreshRequest.current = fetch('/api/auth/refresh', { method: 'POST' })
+          .then(async (refreshResponse) => {
+            const refreshed = await refreshResponse.json().catch(() => ({}))
+            if (!refreshResponse.ok) {
+              throw new Error(refreshed.message || 'Session expired. Please sign in again.')
+            }
+            return refreshed
+          })
+          .finally(() => {
+            refreshRequest.current = null
+          })
+      }
+
+      try {
+        const refreshed = await refreshRequest.current
+        setToken(refreshed.token)
+        setUser(refreshed.user)
+        setProfileDraft({ name: refreshed.user.name, email: refreshed.user.email })
+        response = await sendRequest(refreshed.token)
+      } catch (error) {
+        setToken('')
+        setUser(null)
+        setOrders([])
+        setWishlist(new Set())
+        setActivePage('store')
+        throw error
+      }
+    }
+
     const data = await response.json().catch(() => ({}))
     if (!response.ok) {
       if (response.status === 401) {
@@ -213,20 +269,102 @@ function App() {
   }, [])
 
   useEffect(() => {
-    if (user) {
-      localStorage.setItem('bookstore-user', JSON.stringify(user))
-    } else {
-      localStorage.removeItem('bookstore-user')
+    const currentUrl = new URL(window.location.href)
+    const oauthResult = currentUrl.searchParams.get('oauth')
+    const oauthError = currentUrl.searchParams.get('oauth_error')
+    const provider = currentUrl.searchParams.get('provider')
+    const hasResetToken = new URLSearchParams(currentUrl.hash.slice(1)).has('reset_token')
+    if (!oauthResult && !oauthError && !hasResetToken) return
+
+    currentUrl.searchParams.delete('oauth')
+    currentUrl.searchParams.delete('oauth_error')
+    currentUrl.searchParams.delete('provider')
+    if (hasResetToken) currentUrl.hash = ''
+    window.history.replaceState({}, document.title, `${currentUrl.pathname}${currentUrl.search}${currentUrl.hash}`)
+
+    if (oauthError || !oauthResult) return
+    if (!['github', 'google'].includes(provider)) return
+
+    if (oauthResult === 'linked') {
+      fetch('/api/auth/refresh', { method: 'POST' })
+        .then(async (response) => {
+          const data = await response.json().catch(() => ({}))
+          if (response.status === 204 || response.status === 401) {
+            throw new Error('Session expired. Sign in again before linking an account.')
+          }
+          if (!response.ok) throw new Error(data.message || 'Session expired. Please sign in again.')
+          return data
+        })
+        .then((data) => {
+          setUser(data.user)
+          setProfileDraft({ name: data.user.name, email: data.user.email })
+          setToken(data.token)
+          setActivePage('account')
+          setActionMessage(`${provider === 'github' ? 'GitHub' : 'Google'} account linked.`)
+        })
+        .catch((error) => {
+          setAuthMessage(error.message)
+          setIsAuthOpen(true)
+        })
+      return
     }
-  }, [user])
+    if (oauthResult !== 'complete') return
+
+    oauthCompletionRequest.current ||= fetch(`/api/auth/${provider}/complete`)
+      .then(async (response) => {
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.message || 'Social sign-in failed.')
+        return data
+      })
+    oauthCompletionRequest.current
+      .then((data) => {
+        setUser(data.user)
+        setProfileDraft({ name: data.user.name, email: data.user.email })
+        setOrders([])
+        setToken(data.token)
+        setActivePage(data.user.role === 'admin' || data.user.role === 'manager' ? 'overview' : 'store')
+        setAuthMessage('')
+      })
+      .catch((error) => {
+        setAuthMode('login')
+        setAuthMessage(error.message)
+        setIsAuthOpen(true)
+      })
+  }, [])
 
   useEffect(() => {
-    if (token) {
-      localStorage.setItem('bookstore-token', token)
-    } else {
-      localStorage.removeItem('bookstore-token')
+    localStorage.removeItem('bookstore-token')
+    localStorage.removeItem('bookstore-user')
+
+    if (initialResetToken ||
+        (['complete', 'linked'].includes(initialOAuthResult) &&
+          ['github', 'google'].includes(initialOAuthProvider))) {
+      return
     }
-  }, [token])
+
+    let active = true
+    fetch('/api/auth/refresh', { method: 'POST' })
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}))
+        if (response.status === 204 || response.status === 401) return null
+        if (!response.ok) throw new Error(data.message || 'Could not restore your session.')
+        return data
+      })
+      .then((data) => {
+        if (!active || !data) return
+        setUser(data.user)
+        setProfileDraft({ name: data.user.name, email: data.user.email })
+        setToken(data.token)
+        setActivePage(data.user.role === 'admin' || data.user.role === 'manager' ? 'overview' : 'store')
+      })
+      .catch((error) => {
+        if (active) console.error('Session restoration failed:', error)
+      })
+
+    return () => {
+      active = false
+    }
+  }, [initialResetToken, initialOAuthResult, initialOAuthProvider])
 
   useEffect(() => {
     if (!currentUserId || !token) {
@@ -566,6 +704,34 @@ function App() {
     setAuthMessage('')
 
     try {
+      if (authMode === 'forgot') {
+        const response = await fetch('/api/auth/forgot-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: authForm.email }),
+        })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.message || 'Password recovery is unavailable.')
+        setAuthMessage(data.message)
+        return
+      }
+
+      if (authMode === 'reset') {
+        const response = await fetch('/api/auth/reset-password', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: resetToken, password: authForm.password }),
+        })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.message || 'Password reset failed.')
+        setAuthMode('login')
+        setResetToken('')
+        setAuthForm((current) => ({ ...current, password: '' }))
+        setShowPassword(false)
+        setAuthMessage(data.message)
+        return
+      }
+
       const endpoint = authMode === 'register' ? '/api/auth/register' : '/api/auth/login'
       const payload = authMode === 'register'
         ? { name: authForm.name, email: authForm.email, password: authForm.password }
@@ -590,8 +756,19 @@ function App() {
       setActivePage(data.user.role === 'admin' || data.user.role === 'manager' ? 'overview' : 'store')
       setIsAuthOpen(false)
       setAuthForm({ name: '', email: '', password: '' })
+      setShowPassword(false)
     } catch (error) {
       setAuthMessage(error.message)
+    }
+  }
+
+  const startOAuthLink = async (provider) => {
+    try {
+      setActionMessage('')
+      const { authorizationUrl } = await apiFetch(`/api/auth/${provider}/link`, { method: 'POST' })
+      window.location.assign(authorizationUrl)
+    } catch (error) {
+      setActionMessage(error.message)
     }
   }
 
@@ -632,6 +809,11 @@ function App() {
   }
 
   const handleSignOut = () => {
+    fetch('/api/auth/logout', { method: 'POST' })
+      .then((response) => {
+        if (!response.ok) throw new Error('The server could not revoke this session.')
+      })
+      .catch((error) => console.error('Server sign-out failed:', error))
     setUser(null)
     setToken('')
     setAuthMessage('')
@@ -982,6 +1164,24 @@ function App() {
               <button className="primary-button" type="submit">Save profile</button>
             </form>
 
+            <div className="workspace-panel account-social-links">
+              <h4>Linked sign-in methods</h4>
+              <p>Start OAuth linking from this signed-in account to prevent email-only account linking.</p>
+              <div className="account-link-actions">
+                {oauthProviders.map((provider) => (
+                  <button
+                    className="small-action"
+                    key={provider.id}
+                    onClick={() => startOAuthLink(provider.id)}
+                    type="button"
+                  >
+                    Link {provider.name}
+                  </button>
+                ))}
+                {oauthProviders.length === 0 && <p>No social providers are configured.</p>}
+              </div>
+            </div>
+
             {!isManager && (
               <div className="workspace-panel workspace-wishlist">
                 <h4>Your saved books</h4>
@@ -1238,7 +1438,12 @@ function App() {
             <div className="auth-header">
               <div>
                 <span className="eyebrow dark">Member access</span>
-                <h3>{authMode === 'login' ? 'Welcome back' : 'Create account'}</h3>
+                <h3>
+                  {authMode === 'login' ? 'Welcome back'
+                    : authMode === 'register' ? 'Create account'
+                      : authMode === 'forgot' ? 'Reset your password'
+                        : 'Choose a new password'}
+                </h3>
               </div>
               <button type="button" className="close-cart" onClick={() => setIsAuthOpen(false)}>
                 ×
@@ -1257,43 +1462,93 @@ function App() {
                 </label>
               )}
 
-              <label>
-                Email
-                <input
-                  type="email"
-                  value={authForm.email}
-                  onChange={(event) => setAuthForm((current) => ({ ...current, email: event.target.value }))}
-                  placeholder="you@example.com"
-                />
-              </label>
+              {authMode !== 'reset' && (
+                <label>
+                  Email
+                  <input
+                    type="email"
+                    value={authForm.email}
+                    onChange={(event) => setAuthForm((current) => ({ ...current, email: event.target.value }))}
+                    placeholder="you@example.com"
+                    autoComplete="email"
+                  />
+                </label>
+              )}
 
-              <label>
-                Password
-                <input
-                  type="password"
-                  value={authForm.password}
-                  onChange={(event) => setAuthForm((current) => ({ ...current, password: event.target.value }))}
-                  placeholder="Enter password"
-                  minLength={authMode === 'register' ? 12 : undefined}
-                  maxLength={128}
-                  autoComplete={authMode === 'register' ? 'new-password' : 'current-password'}
-                />
-              </label>
-              {authMode === 'register' && <p className="auth-hint">Use at least 12 characters for your password.</p>}
+              {['login', 'register', 'reset'].includes(authMode) && (
+                <label>
+                  Password
+                  <span className="password-entry">
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      value={authForm.password}
+                      onChange={(event) => setAuthForm((current) => ({ ...current, password: event.target.value }))}
+                      placeholder={authMode === 'reset' ? 'Choose a new password' : 'Enter password'}
+                      minLength={['register', 'reset'].includes(authMode) ? 12 : undefined}
+                      maxLength={128}
+                      autoComplete={['register', 'reset'].includes(authMode) ? 'new-password' : 'current-password'}
+                    />
+                    <button
+                      type="button"
+                      className="password-toggle"
+                      onClick={() => setShowPassword((visible) => !visible)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showPassword ? 'Hide' : 'Show'}
+                    </button>
+                  </span>
+                </label>
+              )}
+              {['register', 'reset'].includes(authMode) && (
+                <p className="auth-hint">Use at least 12 characters for your password.</p>
+              )}
+
+              {authMode === 'login' && (
+                <button
+                  type="button"
+                  className="forgot-password"
+                  onClick={() => {
+                    setAuthMode('forgot')
+                    setAuthMessage('')
+                    setAuthForm((current) => ({ ...current, password: '' }))
+                  }}
+                >
+                  Forgot password?
+                </button>
+              )}
 
               {authMessage && <p className="auth-message">{authMessage}</p>}
 
               <button type="submit" className="primary-button full-width">
-                {authMode === 'login' ? 'Sign in' : 'Create account'}
+                {authMode === 'login' ? 'Sign in'
+                  : authMode === 'register' ? 'Create account'
+                    : authMode === 'forgot' ? 'Send reset link'
+                      : 'Update password'}
               </button>
             </form>
+
+            {['login', 'register'].includes(authMode) && (
+              <div className="auth-social-buttons">
+                {oauthProviders.map((provider) => (
+                  <a className="social-button" href={`/api/auth/${provider.id}`} key={provider.id}>
+                    Continue with {provider.name}
+                  </a>
+                ))}
+              </div>
+            )}
 
             <button
               type="button"
               className="switch-mode"
-              onClick={() => setAuthMode((mode) => (mode === 'login' ? 'register' : 'login'))}
+              onClick={() => {
+                setAuthMode((mode) => mode === 'login' ? 'register' : 'login')
+                setAuthMessage('')
+                setShowPassword(false)
+              }}
             >
-              {authMode === 'login' ? 'Need an account? Register' : 'Already have an account? Sign in'}
+              {authMode === 'login' ? 'Need an account? Register'
+                : authMode === 'register' ? 'Already have an account? Sign in'
+                  : 'Back to sign in'}
             </button>
           </div>
         </div>
