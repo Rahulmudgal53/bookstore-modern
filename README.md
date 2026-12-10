@@ -12,6 +12,8 @@ Requirements: Node.js 22.12+ and Docker Compose (or another PostgreSQL 15+ serve
    node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
    ```
 
+   Set `DATABASE_URL` for your PostgreSQL instance. Before using Docker Compose, also set a non-empty local `POSTGRES_PASSWORD`; the example file intentionally leaves credentials blank. The Compose app must use the `postgres` service as the database hostname.
+
 2. Start the local database and install dependencies:
 
    ```sh
@@ -26,6 +28,12 @@ Requirements: Node.js 22.12+ and Docker Compose (or another PostgreSQL 15+ serve
    ```
 
 Vite runs on port 5173 (or the next available port); the API runs on port 4000. The API applies the schema and starter catalog at startup. Alternatively, run `npm run db:setup` to initialize the database separately.
+
+To enable GitHub sign-in, register an OAuth app with the actual Vite URL as the homepage (`http://localhost:5175` for this local setup) and `http://localhost:4000/api/auth/github/callback` as the callback URL. Set `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, and `VITE_GITHUB_CLIENT_ID` in `.env`; keep the secret server-side only. Set `FRONTEND_URL` to the actual Vite URL if it selects a different port.
+
+Google sign-in is optional. Create a Google OAuth client with `http://localhost:4000/api/auth/google/callback` as an authorized redirect URI, then set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `VITE_GOOGLE_CLIENT_ID` in `.env`. Provider buttons are only shown when the corresponding frontend client ID is configured; the API also safely disables OAuth routes without server credentials. Both providers use state validation and PKCE, and require a verified email for login or registration. New accounts receive the customer role. Existing email matches are never linked automatically: sign into the existing account and use **Link GitHub** or **Link Google** in account settings to explicitly authorize linking. Existing roles and password credentials are preserved.
+
+Email/password and social sign-ins issue short-lived JWT access tokens kept in memory plus rotating, HTTP-only refresh-token cookies. Reloads restore sessions through the refresh endpoint; access tokens are not persisted in browser storage. Set `ACCESS_TOKEN_TTL` (1 minute to 1 hour; default 15 minutes) and `REFRESH_TOKEN_DAYS` (1 to 90 days; default 30) to adjust the limits. Password reset requires SMTP; configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASSWORD`, and `EMAIL_FROM`. Without SMTP configured, the forgot-password endpoint returns an explicit unavailable response rather than pretending to send email. OAuth identities, sessions, refresh tokens, and reset tokens are added by the normal schema setup without deleting existing user data.
 
 Set `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`, `BOOTSTRAP_MANAGER_EMAIL`, and `BOOTSTRAP_MANAGER_PASSWORD` in `.env` before setup to create staff accounts. Bootstrap passwords must be at least 14 characters. Public registration only creates customer accounts. Never use example/default passwords on a public deployment.
 
@@ -68,8 +76,9 @@ The app defaults to `DATABASE_SSL=false` for Render's internal database connecti
 
 ## API
 
-- Public: `GET /api/health`, `GET /api/books`, `GET /api/reviews`, `POST /api/auth/register`, `POST /api/auth/login`
-- Signed-in user: `GET /api/auth/me`, `GET /api/profile`, `PATCH /api/profile`, `GET /api/me/wishlist`, `PUT /api/me/wishlist/:bookId`, `GET /api/orders`, `POST /api/orders`, `PATCH /api/orders/:orderId/cancel`, `POST /api/reviews`
+- Public: `GET /api/health`, `GET /api/books`, `GET /api/reviews`, `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/github`, `GET /api/auth/google`, `POST /api/auth/refresh`, `POST /api/auth/forgot-password`, `POST /api/auth/reset-password`
+- Signed-in user: `GET /api/auth/me`, `POST /api/auth/logout`, `GET /api/profile`, `PATCH /api/profile`, `GET /api/me/wishlist`, `PUT /api/me/wishlist/:bookId`, `GET /api/orders`, `POST /api/orders`, `PATCH /api/orders/:orderId/cancel`, `POST /api/reviews`
+- Explicit account linking: `POST /api/auth/github/link`, `POST /api/auth/google/link` (signed-in session required)
 - Manager/admin: `GET /api/manager/orders`, `POST /api/manager/books`, `PATCH /api/manager/books/:bookId`, `DELETE /api/manager/books/:bookId`, `DELETE /api/reviews/:reviewId`, `PATCH /api/manager/orders/:orderId/status`
 - Admin only: `GET /api/admin/stats`, `GET /api/admin/users`, `PATCH /api/admin/users/:userId`
 
